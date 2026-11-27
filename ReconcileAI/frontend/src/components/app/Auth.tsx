@@ -1,25 +1,17 @@
 "use client";
 
-import { ClerkProvider, SignIn, UserButton, useAuth, useUser } from "@clerk/react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
 import { createContext, useContext, useEffect, useState } from "react";
-import { api, saveSessionToken, setApiTokenProvider, type SessionUser } from "@/lib/api";
+import { api, saveSessionToken, type SessionUser } from "@/lib/api";
 import { useReviewer } from "@/components/providers";
 import { Logo } from "@/components/Logo";
 import { Button, ErrorNote } from "@/components/ui";
 
-// Public by design. With it, Clerk handles sign-in; without it, the API's email-and-password
-// accounts do (and the API decides whether sign-in is required at all).
-const KEY = process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY;
-
+// With login off on the API the workspace opens straight away; with it on, the gate
+// signs in with the shared demo account. There is no sign-in page.
 export function AuthGate({ children }: { children: React.ReactNode }) {
-  if (!KEY) return <LocalGate>{children}</LocalGate>;
-  return (
-    <ClerkProvider publishableKey={KEY} afterSignOutUrl="/">
-      <Gate>{children}</Gate>
-    </ClerkProvider>
-  );
+  return <LocalGate>{children}</LocalGate>;
 }
 
 const LocalUser = createContext<SessionUser | null>(null);
@@ -38,12 +30,11 @@ export function AccountButton() {
   const user = useLocalUser();
   const router = useRouter();
   const qc = useQueryClient();
-  if (KEY) return <UserButton />;
   if (!user) return null;
   const signOut = async () => {
     await api.signOut().catch(() => {});
     saveSessionToken(null);
-    router.replace("/signin");
+    router.replace("/");
     qc.clear();
   };
   return (
@@ -58,16 +49,25 @@ export function AccountButton() {
 }
 
 function LocalGate({ children }: { children: React.ReactNode }) {
-  const router = useRouter();
   const { setReviewer } = useReviewer();
   // Always re-checked on entry, so a result cached before signing in is never trusted.
   const session = useQuery({ queryKey: ["session"], queryFn: api.session, refetchOnMount: "always" });
   const user = session.data?.user ?? null;
   const mustSignIn = !!session.data?.auth_required && !user;
+  const demo = session.data?.demo;
+  const qc = useQueryClient();
+  const [autoError, setAutoError] = useState<Error | null>(null);
+  const noDemo = mustSignIn && !session.isFetching && !demo;
 
+  // No sign-in page: open the workspace straight away with the demo account.
   useEffect(() => {
-    if (mustSignIn && !session.isFetching) router.replace("/signin");
-  }, [mustSignIn, session.isFetching, router]);
+    if (!mustSignIn || session.isFetching || !demo) return;
+    let cancelled = false;
+    api.signIn(demo.username, demo.password)
+      .then(({ token }) => { if (!cancelled) { saveSessionToken(token); qc.invalidateQueries({ queryKey: ["session"] }); } })
+      .catch((e: Error) => { if (!cancelled) setAutoError(e); });
+    return () => { cancelled = true; };
+  }, [mustSignIn, session.isFetching, demo, qc]);
 
   const name = user?.username;
   useEffect(() => {
@@ -80,42 +80,9 @@ function LocalGate({ children }: { children: React.ReactNode }) {
   return (
     <div className="flex min-h-dvh flex-col items-center justify-center gap-6 px-4 py-12">
       <Logo href="/" />
-      {session.error
-        ? <ErrorNote error={session.error} />
-        : <p className="text-[14px] text-fg-3" role="status">Checking sign-in…</p>}
-    </div>
-  );
-}
-
-function Gate({ children }: { children: React.ReactNode }) {
-  const { isLoaded, isSignedIn, getToken } = useAuth();
-  const { user } = useUser();
-  const { reviewer, setReviewer } = useReviewer();
-  const qc = useQueryClient();
-  const [ready, setReady] = useState(false);
-
-  useEffect(() => {
-    if (!isSignedIn) return;
-    setApiTokenProvider(() => getToken());
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- children must not fetch before the token is wired up
-    setReady(true);
-    return () => { setApiTokenProvider(null); setReady(false); qc.clear(); };
-  }, [isSignedIn, getToken, qc]);
-
-  const name = user?.fullName ?? user?.primaryEmailAddress?.emailAddress;
-  useEffect(() => {
-    if (name && !reviewer) setReviewer(name);
-    // Prefill once the profile arrives; the field stays editable afterwards.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [name]);
-
-  if (isSignedIn && ready) return children;
-  return (
-    <div className="flex min-h-dvh flex-col items-center justify-center gap-8 px-4 py-12">
-      <Logo href="/" />
-      {isLoaded && !isSignedIn
-        ? <SignIn routing="hash" withSignUp />
-        : <p className="text-[14px] text-fg-3" role="status">Loading sign-in…</p>}
+      {session.error || autoError || noDemo
+        ? <ErrorNote error={session.error ?? autoError ?? new Error("Sign-in is required but no demo account is configured.")} />
+        : <p className="text-[14px] text-fg-3" role="status">Opening workspace…</p>}
     </div>
   );
 }

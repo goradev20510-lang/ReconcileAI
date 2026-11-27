@@ -77,11 +77,7 @@ let reviewerName = "";
 // HTTP headers only carry Latin-1.
 export const setApiReviewer = (name: string) => { reviewerName = name.replace(/[^\x20-\x7e\xa0-\xff]/g, "").trim(); };
 
-// Set by the Clerk gate. Without Clerk, the stored session token is used.
-let tokenProvider: (() => Promise<string | null>) | null = null;
-export const setApiTokenProvider = (p: typeof tokenProvider) => { tokenProvider = p; };
-
-// Email-and-password sessions (used when Clerk is not configured).
+// Email-and-password sessions (used only when the API has login switched on).
 const SESSION_KEY = "reconcile.session";
 export const readSessionToken = () => localStorage.getItem(SESSION_KEY);
 export const saveSessionToken = (t: string | null) =>
@@ -95,7 +91,7 @@ export type SessionInfo = {
 type SignedIn = { token: string; user: SessionUser };
 
 async function authorise(headers: Headers) {
-  const token = tokenProvider ? await tokenProvider() : readSessionToken();
+  const token = readSessionToken();
   if (token) headers.set("Authorization", `Bearer ${token}`);
 }
 
@@ -123,10 +119,10 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   } catch {
     throw new ApiError("Can't reach the ReconcileAI API. Start it with: uvicorn api.main:app --port 8000");
   }
-  // An expired or revoked session: forget it and ask the person to sign in again.
+  // An expired or revoked session: forget it and reopen the app, which signs in with the demo account again.
   if (res.status === 401 && !path.startsWith("/auth/") && readSessionToken()) {
     saveSessionToken(null);
-    window.location.assign("/signin");
+    window.location.assign("/app");
   }
   if (!res.ok) {
     let msg = `${res.status} ${res.statusText}`;

@@ -30,10 +30,6 @@ export function Landing() {
         <div className="shell pb-16 pt-6">
           <div className="flex items-center justify-between gap-4">
             <Logo />
-            <nav className="flex gap-2" aria-label="Account">
-              <LinkButton href="/signin" variant="quiet">Sign in</LinkButton>
-              <LinkButton href="/signup">Sign up</LinkButton>
-            </nav>
           </div>
           <h1 className="mt-16 text-[clamp(2.4rem,6vw,3.6rem)]">Every rupee, reconciled.</h1>
           <p className="mt-3 max-w-[58ch] text-[17px] text-fg-2">
