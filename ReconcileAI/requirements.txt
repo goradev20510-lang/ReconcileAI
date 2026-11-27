@@ -13,3 +13,11 @@ Pillow>=10.0
 pytesseract>=0.3.10
 xlrd>=2.0
 pytest>=8.0
+fastapi>=0.115
+uvicorn>=0.30
+python-multipart>=0.0.9
+pyjwt[crypto]>=2.9
+# HTTP API for the React frontend (api/main.py)
+fastapi>=0.115
+uvicorn[standard]>=0.30
+python-multipart>=0.0.9
