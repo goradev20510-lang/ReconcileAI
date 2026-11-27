@@ -37,6 +37,7 @@ from database.repositories import (  # noqa: E402
 )
 from decision import adjustments as adj  # noqa: E402
 from decision import review_manager as rm  # noqa: E402
+from decision import vendor_payments as vp  # noqa: E402
 from database import repositories as repo  # noqa: E402
 from security import auth, clerk  # noqa: E402
 
@@ -44,12 +45,19 @@ from security import auth, clerk  # noqa: E402
 async def _lifespan(_app):
     initialise_database()
     auth.bootstrap_admin()
+    if auth.ensure_demo_account():
+        from data.demo_seed import seed_if_empty
+        seed_if_empty()
     yield
 
 
 app = FastAPI(title="ReconcileAI API", version="1.0", lifespan=_lifespan)
 ORIGINS = [o.strip() for o in
            os.getenv("RECONCILE_CORS", "http://localhost:3000,http://127.0.0.1:3000").split(",") if o.strip()]
+
+
+# Reachable without signing in. Each handler checks what it needs itself.
+PUBLIC_PATHS = {"/api/health", "/api/auth/session", "/api/auth/signin", "/api/auth/signup", "/api/auth/signout"}
 
 
 def _required_role(method: str, path: str) -> str:
@@ -64,17 +72,21 @@ def _required_role(method: str, path: str) -> str:
 async def _guard_requests(request: Request, call_next):
     """Login (Clerk when configured, else HTTP Basic) and cross-site request protection."""
     method, path = request.method, request.url.path
-    if method == "OPTIONS" or path == "/api/health":
+    if method == "OPTIONS":
         return await call_next(request)
     origin = request.headers.get("origin")
     if method not in ("GET", "HEAD") and origin and origin not in ORIGINS:
         return JSONResponse({"detail": "Requests from this origin are not allowed."}, status_code=403)
+    if path in PUBLIC_PATHS:
+        return await call_next(request)
     if settings.AUTH_ENABLED or clerk.enabled():
         user = None
         scheme, _, token = request.headers.get("authorization", "").partition(" ")
         if clerk.enabled():
             if scheme.lower() == "bearer":
                 user = await run_in_threadpool(clerk.authenticate, token, ORIGINS)
+        elif scheme.lower() == "bearer":
+            user = await run_in_threadpool(auth.session_user, token)
         elif scheme.lower() == "basic":
             try:
                 name, _, password = base64.b64decode(token).decode("utf-8").partition(":")
@@ -82,7 +94,8 @@ async def _guard_requests(request: Request, call_next):
             except (binascii.Error, UnicodeDecodeError, ValueError):
                 user = None
         if not user:
-            challenge = "Bearer" if clerk.enabled() else 'Basic realm="ReconcileAI"'
+            # A Basic challenge would make browsers pop a dialog over the website's own sign-in.
+            challenge = "Bearer" if clerk.enabled() or scheme.lower() == "bearer" else 'Basic realm="ReconcileAI"'
             return JSONResponse({"detail": "Sign in to continue."}, status_code=401,
                                 headers={"WWW-Authenticate": challenge})
         if not auth.has_role(user, _required_role(method, path)):
@@ -184,6 +197,70 @@ def _remittance(utr: str | None) -> dict | None:
             "evidence_text": json.loads(rem.get("evidence_text") or "[]")}
 
 
+# ── website sign-in ─────────────────────────────────────────────────────────
+
+class CredentialsBody(BaseModel):
+    username: str
+    password: str
+
+
+def _local_auth_only() -> None:
+    if clerk.enabled():
+        raise HTTPException(404, "Sign-in is handled by Clerk.")
+
+
+def _bearer(authorization: str | None) -> str:
+    scheme, _, token = (authorization or "").partition(" ")
+    return token if scheme.lower() == "bearer" else ""
+
+
+def _signed_in(user: dict) -> dict:
+    return {"token": auth.start_session(user["username"]), "user": user}
+
+
+@app.get("/api/auth/session")
+def auth_session(authorization: str | None = Header(None)) -> dict:
+    _local_auth_only()
+    demo = bool(settings.DEMO_USER and settings.DEMO_PASSWORD)
+    return {"auth_required": settings.AUTH_ENABLED,
+            "signup_enabled": settings.SIGNUP_ENABLED,
+            "demo": {"username": settings.DEMO_USER, "password": settings.DEMO_PASSWORD} if demo else None,
+            "user": auth.session_user(_bearer(authorization))}
+
+
+@app.post("/api/auth/signup")
+def auth_signup(body: CredentialsBody) -> dict:
+    _local_auth_only()
+    if not settings.SIGNUP_ENABLED:
+        raise HTTPException(403, "Sign-up is switched off. Ask an administrator for an account.")
+    try:
+        return _signed_in(auth.register(body.username, body.password))
+    except auth.UsernameTaken as e:
+        raise HTTPException(409, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/auth/signin")
+def auth_signin(body: CredentialsBody) -> dict:
+    _local_auth_only()
+    user = None
+    if len(body.password) <= auth.MAX_PASSWORD:
+        user = auth.authenticate(auth.normalise_username(body.username), body.password)
+    if not user:
+        raise HTTPException(401, "Wrong email or password, or too many attempts. Try again in a few minutes.")
+    return _signed_in(user)
+
+
+@app.post("/api/auth/signout")
+def auth_signout(authorization: str | None = Header(None)) -> dict:
+    _local_auth_only()
+    token = _bearer(authorization)
+    if token:
+        auth.end_session(token)
+    return {"signed_out": True}
+
+
 # ── overview ────────────────────────────────────────────────────────────────
 
 @app.get("/api/summary")
@@ -192,6 +269,7 @@ def summary() -> dict:
     txns = get_all_transactions()
     s["amount_duplicate"] = round(sum(float(t["credit_amount"] or 0) for t in txns if t["status"] == "duplicate"), 2)
     s["review_queue"] = len(review_queue(get_open_review_cases()))
+    s.update(vp.payables_summary())
     return s
 
 
@@ -233,6 +311,54 @@ def transaction_reverse(tid: str, body: NoteBody, request: Request,
                         x_reviewer: str | None = Header(None)) -> dict:
     return _guard(rm.reverse_transaction, tid, reviewer=_reviewer(request, x_reviewer),
                   notes=_need_note(body.notes))
+
+
+# ── statement and outgoing payments ─────────────────────────────────────────
+
+@app.get("/api/statement")
+def statement() -> list[dict]:
+    return vp.statement()
+
+
+@app.get("/api/vendor-bills")
+def vendor_bills() -> list[dict]:
+    return vp.list_bills()
+
+
+@app.get("/api/debits/{tid}")
+def debit_detail(tid: str) -> dict:
+    return _guard(vp.debit_detail, tid)
+
+
+class LinkBody(BaseModel):
+    bill_id: str
+    notes: str = ""
+
+
+class OnFileBody(BaseModel):
+    on_file: bool
+
+
+@app.post("/api/debits/{tid}/link")
+def debit_link(tid: str, body: LinkBody, request: Request, x_reviewer: str | None = Header(None)) -> dict:
+    return _guard(vp.link_payment, tid, body.bill_id, reviewer=_reviewer(request, x_reviewer), notes=body.notes)
+
+
+@app.post("/api/debits/{tid}/not-vendor")
+def debit_not_vendor(tid: str, body: NoteBody, request: Request, x_reviewer: str | None = Header(None)) -> dict:
+    return _guard(vp.mark_not_vendor, tid, reviewer=_reviewer(request, x_reviewer), notes=_need_note(body.notes))
+
+
+@app.post("/api/payments/{payment_id}/unlink")
+def payment_unlink(payment_id: str, body: NoteBody, request: Request,
+                   x_reviewer: str | None = Header(None)) -> dict:
+    return _guard(vp.unlink_payment, payment_id, reviewer=_reviewer(request, x_reviewer),
+                  notes=_need_note(body.notes))
+
+
+@app.post("/api/vendor-bills/{bill_id}/on-file")
+def bill_on_file(bill_id: str, body: OnFileBody, request: Request, x_reviewer: str | None = Header(None)) -> dict:
+    return _guard(vp.set_bill_on_file, bill_id, body.on_file, reviewer=_reviewer(request, x_reviewer))
 
 
 # ── invoices ────────────────────────────────────────────────────────────────
@@ -327,7 +453,8 @@ def review_decide(case_id: str, body: DecisionBody, request: Request,
 @app.post("/api/demo/load")
 def demo_load() -> dict:
     from extraction.ingestion import load_synthetic_dataset
-    return load_synthetic_dataset()
+    from extraction.vendor_bills import load_sample
+    return {**load_synthetic_dataset(), "vendor": load_sample()}
 
 
 _batch_lock = threading.Lock()
@@ -388,6 +515,9 @@ async def import_file(kind: str, file: UploadFile | None = File(None), bank_name
         name, content = "pasted_email.txt", text.encode("utf-8")
     else:
         raise HTTPException(400, "Choose a file to import.")
+    if kind == "vendor_bill":
+        from extraction.vendor_bills import ingest_vendor_bills
+        return ingest_vendor_bills(name, content)
     if kind == "bank":
         return ingest_bank_statement(name, content, bank_name=bank_name)
     if kind == "invoice":
